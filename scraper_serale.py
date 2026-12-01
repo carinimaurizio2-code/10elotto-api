@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Scraper 10eLotto SERALE per GitHub Actions (Versione Ottimizzata).
-- Timeout ridotto per evitare blocchi.
-- Watchdog di sicurezza (max 3 minuti).
-- Gestione festività italiane.
-- Aggiorna data/LAST_RUN.txt quando aggiunge nuove estrazioni.
+Scraper 10eLotto SERALE per GitHub Actions (versione corretta).
+
+Novita' rispetto alla versione precedente:
+- Gira SEMPRE (anche domenica/mercoledi mattina): cosi' il recupero del giorno dopo funziona.
+- Scarica tutte le fonti e le confronta: una data nuova entra solo se confermata da
+  almeno 2 fonti concordi, oppure se la da' Lottologia (stessa regola del programma).
+- Corregge una data degli ultimi 15 giorni solo se >= 2 fonti concordano su numeri diversi.
+- Allarme (run rosso + mail) se manca l'ultima estrazione attesa, sia la sera sia la mattina dopo.
+- LAST_RUN.txt scritto almeno una volta al giorno (stato OK / IN_ATTESA / IN_RITARDO).
+- Ritenta 1 volta ogni fonte; segnala chiaramente HTTP 403/429 (sito che blocca GitHub)
+  e il caso "pagina scaricata ma 0 estrazioni lette" (parser da rivedere).
 """
 
 import csv
 import os
 import re
 import sys
+import time
 import signal
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dtime
 
 try:
     from zoneinfo import ZoneInfo
@@ -23,28 +30,29 @@ except ImportError:
 import requests
 from bs4 import BeautifulSoup
 
-# --- WATCHDOG: Uccidi lo script se supera i 3 minuti (180 secondi) ---
-def handler(signum, frame):
-    print("!!! TIMEOUT GLOBALE: Lo script ha superato i 3 minuti. Uscita forzata.", flush=True)
+# --- WATCHDOG: uccide lo script se supera i 3 minuti ---
+def _watchdog(signum, frame):
+    print("!!! TIMEOUT GLOBALE: lo script ha superato i 3 minuti. Uscita forzata.", flush=True)
     sys.exit(1)
 
-# Imposta l'allarme (funziona su Linux/Mac/GitHub Actions)
 try:
-    signal.signal(signal.SIGALRM, handler)
+    signal.signal(signal.SIGALRM, _watchdog)
     signal.alarm(180)
-except AttributeError:
-    pass  # Su Windows locale non funziona, ma su GitHub Actions (Linux) sì.
+except (AttributeError, ValueError):
+    pass
 
 # --- CONFIGURAZIONE ---
 TZ = ZoneInfo("Europe/Rome")
-GIORNI_ESTRAZIONE = (1, 3, 4, 5)          # weekday(): lun=0 -> mar(1), gio(3), ven(4), sab(5)
+GIORNI_ESTRAZIONE = (1, 3, 4, 5)          # weekday(): mar, gio, ven, sab
 ORA_ESTRAZIONE_MIN = 20 * 60 + 5          # 20:05
-ORA_ALLARME_MIN = 21 * 60 + 30            # 21:30
+ORA_ALLARME = dtime(21, 30)               # dopo questa ora l'estrazione deve esserci
+FINESTRA_ALLARME_ORE = 18                 # l'allarme resta attivo fino alla mattina dopo
+GIORNI_CORREZIONE = 15                    # le correzioni sono ammesse solo sulle ultime 15 giorni
 
 CSV_PATH = "data/archivio_serale.csv"
+LAST_RUN_PATH = "data/LAST_RUN.txt"
 CAMPI = ["Data", "Concorso", "Numeri", "Oro", "DoppioOro"]
 
-# Festività fisse (GG/MM)
 FESTIVITA_FISSE = {
     "01/01", "06/01", "25/04", "01/05", "02/06",
     "15/08", "01/11", "08/12", "25/12", "26/12"
@@ -68,14 +76,17 @@ MESI_FULL = {"gennaio": 1, "febbraio": 2, "marzo": 3, "aprile": 4, "maggio": 5,
 MESI_ABBR = {"gen": 1, "feb": 2, "mar": 3, "apr": 4, "mag": 5, "giu": 6,
              "lug": 7, "ago": 8, "set": 9, "ott": 10, "nov": 11, "dic": 12}
 
+
 def log(msg):
     print(f"[{datetime.now(TZ):%Y-%m-%d %H:%M:%S}] {msg}", flush=True)
+
 
 def pulisci_html(html):
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style"]):
         tag.extract()
     return re.sub(r"\s+", " ", soup.get_text(separator=" ")).strip()
+
 
 def split_doppio(raw, oro, numeri):
     raw = raw.strip()
@@ -93,6 +104,7 @@ def split_doppio(raw, oro, numeri):
         return d if d in numeri else None
     return None
 
+
 def valida(numeri, oro, doppio):
     if len(numeri) != 20 or len(set(numeri)) != 20: return False
     if any(n < 1 or n > 90 for n in numeri): return False
@@ -107,8 +119,9 @@ def valida(numeri, oro, doppio):
     if not (500 <= sum(s) <= 1350): return False
     return True
 
+
 # ---------------------------------------------------------------------------
-# PARSERS
+# PARSERS (invariati)
 # ---------------------------------------------------------------------------
 def parse_lottologia(html):
     testo = re.sub(r"<script[\s\S]*?</script>", " ", html, flags=re.I)
@@ -146,6 +159,7 @@ def parse_lottologia(html):
         except Exception: continue
     return out
 
+
 def parse_edl(html):
     testo = pulisci_html(html)
     rx = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
@@ -174,6 +188,7 @@ def parse_edl(html):
         except Exception: continue
     return out
 
+
 def parse_dieci5(html):
     testo = pulisci_html(html)
     rx = re.compile(r"Estrazione\s+10eLotto\s+Serale\s+del\s+(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", re.I)
@@ -197,7 +212,9 @@ def parse_dieci5(html):
         except Exception: continue
     return out
 
+
 PARSERS = {"lottologia": parse_lottologia, "edl": parse_edl, "dieci5": parse_dieci5}
+
 
 # ---------------------------------------------------------------------------
 # GESTIONE CSV
@@ -209,15 +226,16 @@ def carica_archivio():
             with open(CSV_PATH, "r", encoding="utf-8-sig", newline="") as f:
                 for row in csv.DictReader(f, delimiter=";"):
                     if row.get("Data"):
-                        data_key = row["Data"].split()[0]
-                        archivio[data_key] = row
+                        archivio[row["Data"].split()[0]] = row
         except Exception as e:
             log(f"Errore lettura archivio esistente: {e}")
     return archivio
 
+
 def salva_archivio(archivio):
     os.makedirs(os.path.dirname(CSV_PATH), exist_ok=True)
     tmp = CSV_PATH + ".tmp"
+
     def chiave_ordine(r):
         try: return datetime.strptime(r["Data"], "%d/%m/%Y %H:%M")
         except ValueError: return datetime.strptime(r["Data"].split()[0], "%d/%m/%Y")
@@ -229,104 +247,213 @@ def salva_archivio(archivio):
     os.replace(tmp, CSV_PATH)
     log(f"Archivio salvato in {CSV_PATH}")
 
+
+def chiave_numeri_riga(row):
+    try:
+        return tuple(sorted(int(x) for x in row["Numeri"].split()))
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# LOGICA DATE
+# ---------------------------------------------------------------------------
+def ultima_attesa(ora):
+    """Data dell'ultima estrazione serale gia' dovuta (dopo le 20:05), saltando giorni senza estrazione."""
+    d = ora.date()
+    if ora.hour * 60 + ora.minute < ORA_ESTRAZIONE_MIN:
+        d -= timedelta(days=1)
+    for _ in range(8):
+        if d.weekday() in GIORNI_ESTRAZIONE and d.strftime("%d/%m") not in FESTIVITA_FISSE:
+            return d
+        d -= timedelta(days=1)
+    return d
+
+
+def scarica(fonte):
+    """Scarica una pagina con 1 nuovo tentativo. Restituisce il testo oppure None."""
+    for tentativo in (1, 2):
+        try:
+            resp = requests.get(fonte["url"], headers=HEADERS, timeout=10)
+            if resp.status_code == 200:
+                return resp.text
+            extra = " (il sito blocca l'accesso da GitHub)" if resp.status_code in (403, 429) else ""
+            log(f"   Errore HTTP {resp.status_code}{extra}")
+            if resp.status_code in (403, 404):
+                return None
+        except requests.exceptions.RequestException as e:
+            log(f"   Errore rete (tentativo {tentativo}): {e}")
+        if tentativo == 1:
+            time.sleep(3)
+    return None
+
+
+def raccogli(ora):
+    """Scarica tutte le fonti. Ritorna {data 'dd/mm/YYYY': {nome_fonte: (d, numeri, oro, doppio)}}."""
+    per_data = {}
+    minuti = ora.hour * 60 + ora.minute
+    limite_recente = (ora - timedelta(days=GIORNI_CORREZIONE)).date()
+    fonti_ok = 0
+    for fonte in FONTI:
+        nome = fonte["nome"]
+        log(f"-> Download da {nome}...")
+        html = scarica(fonte)
+        if html is None:
+            log(f"   {nome}: NON raggiungibile.")
+            continue
+        try:
+            dati = PARSERS[fonte["parser"]](html)
+        except Exception as e:
+            log(f"   {nome}: errore parsing: {e}")
+            dati = []
+        if not dati:
+            log(f"   ATTENZIONE {nome}: pagina scaricata ma 0 estrazioni lette: il parser potrebbe non funzionare piu'.")
+            continue
+        fonti_ok += 1
+        ultima = max(d for d, _, _, _ in dati)
+        log(f"   {nome}: {len(dati)} estrazioni valide, ultima {ultima:%d/%m/%Y}.")
+        for d, numeri, oro, doppio in dati:
+            if d.date() > ora.date():
+                continue
+            if d.date() == ora.date() and minuti < ORA_ESTRAZIONE_MIN:
+                continue
+            # i siti "secondari" mostrano solo lo storico recente: si usano solo le ultime settimane
+            if fonte["parser"] != "lottologia" and d.date() < limite_recente:
+                continue
+            per_data.setdefault(d.strftime("%d/%m/%Y"), {})[nome] = (d, numeri, oro, doppio)
+    log(f"Fonti utilizzabili: {fonti_ok}/{len(FONTI)}")
+    return per_data
+
+
+def decidi(per_fonte):
+    """Raggruppa le fonti per numeri uguali. Ritorna (record, nomi_concordi, discordanza)."""
+    gruppi = {}
+    for nome, rec in per_fonte.items():
+        gruppi.setdefault(tuple(sorted(rec[1])), []).append(nome)
+    ordinati = sorted(gruppi.items(), key=lambda kv: (len(kv[1]), "Lottologia" in kv[1]), reverse=True)
+    _, nomi = ordinati[0]
+    ordine = [f["nome"] for f in FONTI]
+    nomi_ord = sorted(nomi, key=lambda n: ordine.index(n))
+    return per_fonte[nomi_ord[0]], nomi_ord, len(ordinati) > 1
+
+
+# ---------------------------------------------------------------------------
+# LAST_RUN
+# ---------------------------------------------------------------------------
+def leggi_last_run():
+    dati = {}
+    try:
+        with open(LAST_RUN_PATH, "r", encoding="utf-8") as f:
+            for riga in f:
+                if "=" in riga:
+                    k, v = riga.strip().split("=", 1)
+                    dati[k] = v
+    except Exception:
+        pass
+    return dati
+
+
+def scrivi_last_run(ora, archivio, nuove, corrette, atteso, stato):
+    try:
+        ultima = max(archivio.keys(), key=lambda k: datetime.strptime(k, "%d/%m/%Y"))
+    except ValueError:
+        ultima = "-"
+    os.makedirs(os.path.dirname(LAST_RUN_PATH), exist_ok=True)
+    with open(LAST_RUN_PATH, "w", encoding="utf-8") as f:
+        f.write(f"ora_italia={ora:%Y-%m-%d %H:%M:%S}\n")
+        f.write(f"controllo={ora:%Y-%m-%d}\n")
+        f.write(f"righe={len(archivio)}\n")
+        f.write(f"nuove={nuove}\n")
+        f.write(f"corrette={corrette}\n")
+        f.write(f"ultima={ultima}\n")
+        f.write(f"atteso={atteso:%d/%m/%Y}\n")
+        f.write(f"stato={stato}\n")
+    log(f"LAST_RUN.txt aggiornato (stato {stato}).")
+
+
 # ---------------------------------------------------------------------------
 # MAIN
 # ---------------------------------------------------------------------------
 def main():
     ora = datetime.now(TZ)
-    oggi_str = ora.strftime("%d/%m/%Y")
-    oggi_festa_key = ora.strftime("%d/%m")
-    minuti = ora.hour * 60 + ora.minute
+    atteso = ultima_attesa(ora)
+    atteso_str = atteso.strftime("%d/%m/%Y")
+    limite_corr = (ora - timedelta(days=GIORNI_CORREZIONE)).date()
 
-    giorno_settimana = ora.weekday()
-    giorno_estrazione_teorico = giorno_settimana in GIORNI_ESTRAZIONE
-    is_festivo = oggi_festa_key in FESTIVITA_FISSE
-
-    log(f"Avvio aggiornamento: Oggi è {oggi_str} ({ora.strftime('%A')})")
-    log(f"Giorno estrazione teorico: {'SI' if giorno_estrazione_teorico else 'NO'} | Festività: {'SI' if is_festivo else 'NO'}")
+    log(f"Avvio: oggi {ora:%d/%m/%Y %H:%M} | ultima estrazione attesa: {atteso_str}")
 
     archivio = carica_archivio()
     log(f"Archivio caricato: {len(archivio)} righe.")
+    if not archivio:
+        log("!!! ARCHIVIO VUOTO O ILLEGGIBILE: mi fermo per non sovrascrivere i dati.")
+        sys.exit(1)
 
-    if is_festivo:
-        log("Oggi è festivo: nessuna estrazione attesa. Esco senza errori.")
-        sys.exit(0)
+    per_data = raccogli(ora)
 
-    if not giorno_estrazione_teorico:
-        log("Oggi non è giorno di estrazione. Esco senza errori.")
-        sys.exit(0)
+    nuove = corrette = 0
+    for k in sorted(per_data, key=lambda s: datetime.strptime(s, "%d/%m/%Y")):
+        rec, nomi, discordanza = decidi(per_data[k])
+        d, numeri, oro, doppio = rec
+        confermata = len(nomi) >= 2 or "Lottologia" in nomi
 
-    if oggi_str in archivio:
-        log(f"L'estrazione di oggi ({oggi_str}) è già presente nell'archivio.")
+        if discordanza:
+            log(f"   DISCREPANZA {k}: le fonti non concordano; prevale {'+'.join(nomi)}.")
 
-    nuove = 0
-    limite_recente = (ora - timedelta(days=15)).date()
-
-    for fonte in FONTI:
-        if nuove > 0 and oggi_str in archivio and fonte["nome"] != "Lottologia":
-            log("Dati odierni trovati e aggiornati. Skip fonti secondarie.")
-            break
-
-        log(f"-> Download da {fonte['nome']}...")
-        try:
-            # TIMEOUT RIDOTTO A 10 SECONDI per evitare blocchi su GitHub Actions
-            resp = requests.get(fonte["url"], headers=HEADERS, timeout=10)
-            if resp.status_code != 200:
-                log(f"   Errore HTTP {resp.status_code}")
+        if k not in archivio:
+            if not confermata:
+                log(f"   {k}: vista solo da {nomi[0]} (non confermata): NON aggiunta.")
                 continue
+            archivio[k] = {
+                "Data": d.strftime("%d/%m/%Y %H:%M"),
+                "Concorso": str(d.timetuple().tm_yday),
+                "Numeri": " ".join(f"{n:02d}" for n in numeri),
+                "Oro": str(oro),
+                "DoppioOro": str(doppio),
+            }
+            nuove += 1
+            log(f"   [+] Aggiunta estrazione del {k} (fonti: {'+'.join(nomi)})")
+        else:
+            esistente = chiave_numeri_riga(archivio[k])
+            if esistente is not None and esistente != tuple(sorted(numeri)):
+                if len(nomi) >= 2 and d.date() >= limite_corr:
+                    archivio[k]["Numeri"] = " ".join(f"{n:02d}" for n in numeri)
+                    archivio[k]["Oro"] = str(oro)
+                    archivio[k]["DoppioOro"] = str(doppio)
+                    corrette += 1
+                    log(f"   [~] CORRETTA estrazione del {k}: confermata da {'+'.join(nomi)}")
+                else:
+                    log(f"   {k}: numeri diversi da quelli in archivio ma non confermati da 2 fonti: archivio NON modificato.")
 
-            dati = PARSERS[fonte["parser"]](resp.text)
-
-            dati_filtrati = []
-            for d, numeri, oro, doppio in dati:
-                if fonte["parser"] == "lottologia" or d.date() >= limite_recente:
-                    dati_filtrati.append((d, numeri, oro, doppio))
-
-            log(f"   Trovate {len(dati_filtrati)} estrazioni valide.")
-
-            for d, numeri, oro, doppio in dati_filtrati:
-                k = d.strftime("%d/%m/%Y")
-                if k in archivio:
-                    continue
-
-                archivio[k] = {
-                    "Data": d.strftime("%d/%m/%Y %H:%M"),
-                    "Concorso": str(d.timetuple().tm_yday),
-                    "Numeri": " ".join(f"{n:02d}" for n in numeri),
-                    "Oro": str(oro),
-                    "DoppioOro": str(doppio),
-                }
-                nuove += 1
-                log(f"   [+] Aggiunta estrazione del {k}")
-
-        except requests.exceptions.RequestException as e:
-            log(f"   Errore rete (timeout o connessione): {e}")
-        except Exception as e:
-            log(f"   Errore parsing: {e}")
-
-    if nuove > 0:
+    if nuove or corrette:
         salva_archivio(archivio)
-        log(f"Aggiornamento completato: +{nuove} nuove estrazioni.")
-        # --- NOVITÀ: aggiorna il file di monitoraggio LAST_RUN.txt ---
+        log(f"Aggiornamento completato: +{nuove} nuove, {corrette} corrette.")
+    else:
+        log("Nessuna novita'.")
+
+    # --- stato e allarme ---
+    limite_allarme = datetime.combine(atteso, ORA_ALLARME, tzinfo=TZ)
+    presente = atteso_str in archivio
+    if presente:
+        stato = "OK"
+    elif ora < limite_allarme:
+        stato = "IN_ATTESA"
+    else:
+        stato = "IN_RITARDO"
+
+    prec = leggi_last_run()
+    if nuove or corrette or prec.get("controllo") != f"{ora:%Y-%m-%d}" or prec.get("stato") != stato:
         try:
-            ultima = max(archivio.keys(), key=lambda k: datetime.strptime(k, "%d/%m/%Y"))
-            with open("data/LAST_RUN.txt", "w", encoding="utf-8") as f:
-                f.write(f"ora_italia={datetime.now(TZ):%Y-%m-%d %H:%M:%S}\n")
-                f.write(f"righe={len(archivio)}\n")
-                f.write(f"nuove={nuove}\n")
-                f.write(f"ultima={ultima}\n")
-            log("LAST_RUN.txt aggiornato.")
+            scrivi_last_run(ora, archivio, nuove, corrette, atteso, stato)
         except Exception as e:
             log(f"LAST_RUN non scritto: {e}")
-    else:
-        log("Nessuna nuova estrazione trovata.")
 
-    if minuti >= ORA_ALLARME_MIN and oggi_str not in archivio:
-        log(f"!!! ALLARME: Sono le {ora.strftime('%H:%M')}, è giorno di estrazione, ma non ho trovato i dati di oggi.")
-        log("!!! Le fonti potrebbero essere down o cambiate. Verificare manualmente.")
+    if not presente and limite_allarme <= ora < limite_allarme + timedelta(hours=FINESTRA_ALLARME_ORE):
+        log(f"!!! ALLARME: manca l'estrazione del {atteso_str} (ora {ora:%H:%M}).")
+        log("!!! Le fonti potrebbero essere down, bloccate o cambiate. Controllare i log sopra.")
         sys.exit(1)
 
     sys.exit(0)
+
 
 if __name__ == "__main__":
     main()
