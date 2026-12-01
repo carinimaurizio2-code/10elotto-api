@@ -5,8 +5,8 @@ on:
     # Giorni estrazione: mar(2), gio(4), ven(5), sab(6).
     # 18:00-21:50 UTC copre le 19:00-22:50 italiane (sia ora legale sia solare).
     - cron: '*/10 18-21 * * 2,4,5,6'
-    # Recupero la mattina dopo (mer, ven, sab, dom) se la sera e' andata male.
-    - cron: '30 7 * * 0,3,5,6'
+    # Recupero la mattina dopo: ORA OGNI GIORNO (lo script e' sicuro da rieseguire).
+    - cron: '30 7 * * *'
   workflow_dispatch:
 
 # Un solo gruppo di concorrenza: evita che due run facciano push insieme
@@ -20,13 +20,13 @@ permissions:
 jobs:
   aggiorna:
     runs-on: ubuntu-latest
-    timeout-minutes: 10   # sicurezza: il job non puo' restare appeso piu' di 10 minuti
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           ref: main
-          fetch-depth: 0   # serve per il rebase prima del push
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -44,7 +44,8 @@ jobs:
         run: |
           git config --global user.email "bot@10elotto.it"
           git config --global user.name "10eLotto Bot"
-          git add data/archivio_serale.csv data/LAST_RUN.txt
+          # -A data/ : niente errore se LAST_RUN.txt non esiste ancora
+          git add -A data/
           if git diff --staged --quiet; then
             echo "Nessuna modifica da salvare"
             exit 0
