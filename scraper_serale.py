@@ -255,6 +255,60 @@ def chiave_numeri_riga(row):
         return None
 
 
+def _data_riga(chiave):
+    try:
+        return datetime.strptime(chiave, "%d/%m/%Y")
+    except ValueError:
+        return None
+
+
+def concorso_progressivo(archivio, d):
+    """Numero di concorso = progressivo nell'anno (1 = prima estrazione dell'anno).
+    Si parte dal concorso dell'estrazione precedente dello stesso anno + 1: cosi' resta
+    corretto anche se nell'archivio manca qualche data."""
+    precedenti = []
+    for k, r in archivio.items():
+        dr = _data_riga(k)
+        if dr is not None and dr.year == d.year and dr.date() < d.date():
+            precedenti.append((dr, r))
+    if not precedenti:
+        return 1
+    ultimo = max(precedenti, key=lambda x: x[0])[1]
+    try:
+        return int(ultimo["Concorso"]) + 1
+    except (ValueError, KeyError, TypeError):
+        return len(precedenti) + 1
+
+
+def correggi_concorsi(archivio):
+    """Le righe create dalla vecchia versione avevano Concorso = giorno dell'anno
+    (es. 332 per il 28/11). Un concorso reale e' sempre < giorno dell'anno, quindi
+    l'uguaglianza identifica con certezza le righe sbagliate: le rinumera in ordine di data.
+    Ritorna quante righe sono state corrette."""
+    righe = []
+    for k, r in archivio.items():
+        dr = _data_riga(k)
+        if dr is not None:
+            righe.append((dr, k, r))
+    righe.sort(key=lambda x: x[0])
+    corrette = 0
+    ultimo_per_anno = {}
+    for dr, k, r in righe:
+        anno = dr.year
+        try:
+            attuale = int(r.get("Concorso", ""))
+        except ValueError:
+            attuale = None
+        if attuale is not None and attuale == dr.timetuple().tm_yday:
+            nuovo = ultimo_per_anno[anno] + 1 if anno in ultimo_per_anno else 1
+            r["Concorso"] = str(nuovo)
+            corrette += 1
+            attuale = nuovo
+        if attuale is not None:
+            ultimo_per_anno[anno] = attuale
+    return corrette
+
+
 # ---------------------------------------------------------------------------
 # LOGICA DATE
 # ---------------------------------------------------------------------------
@@ -388,6 +442,10 @@ def main():
         log("!!! ARCHIVIO VUOTO O ILLEGGIBILE: mi fermo per non sovrascrivere i dati.")
         sys.exit(1)
 
+    rinumerate = correggi_concorsi(archivio)
+    if rinumerate:
+        log(f"Corretti {rinumerate} numeri di concorso (erano il giorno dell'anno).")
+
     per_data = raccogli(ora)
 
     nuove = corrette = 0
@@ -405,7 +463,7 @@ def main():
                 continue
             archivio[k] = {
                 "Data": d.strftime("%d/%m/%Y %H:%M"),
-                "Concorso": str(d.timetuple().tm_yday),
+                "Concorso": str(concorso_progressivo(archivio, d)),
                 "Numeri": " ".join(f"{n:02d}" for n in numeri),
                 "Oro": str(oro),
                 "DoppioOro": str(doppio),
@@ -424,7 +482,7 @@ def main():
                 else:
                     log(f"   {k}: numeri diversi da quelli in archivio ma non confermati da 2 fonti: archivio NON modificato.")
 
-    if nuove or corrette:
+    if nuove or corrette or rinumerate:
         salva_archivio(archivio)
         log(f"Aggiornamento completato: +{nuove} nuove, {corrette} corrette.")
     else:
