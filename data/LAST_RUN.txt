@@ -1,7 +1,7 @@
-ora_italia=2026-12-19 21:43:52
-controllo=2026-12-19
+ora_italia=2026-12-20 00:35:24
+controllo=2026-12-20
 righe=2907
-nuove=1
+nuove=0
 corrette=0
 ultima=19/12/2026
 atteso=19/12/2026
