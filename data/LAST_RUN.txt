@@ -1,8 +1,8 @@
-ora_italia=2026-12-22 16:09:45
+ora_italia=2026-12-22 23:38:19
 controllo=2026-12-22
-righe=2907
-nuove=0
+righe=2908
+nuove=1
 corrette=0
-ultima=19/12/2026
-atteso=19/12/2026
+ultima=22/12/2026
+atteso=22/12/2026
 stato=OK
