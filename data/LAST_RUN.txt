@@ -1,5 +1,5 @@
-ora_italia=2026-12-26 15:20:27
-controllo=2026-12-26
+ora_italia=2026-12-27 01:52:32
+controllo=2026-12-27
 righe=2909
 nuove=0
 corrette=0
