@@ -1,5 +1,5 @@
-ora_italia=2027-01-01 16:56:24
-controllo=2027-01-01
+ora_italia=2027-01-02 00:00:39
+controllo=2027-01-02
 righe=2913
 nuove=0
 corrette=0
